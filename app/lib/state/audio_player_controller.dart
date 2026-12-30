@@ -101,6 +101,9 @@ class AudioPlaybackNotifier extends Notifier<ActiveAudioState> {
   bool _sessionBound = false;
   bool _resumeAfterTransientInterruption = false;
   double? _preDuckVolume;
+  int? _sampleRateHz;
+  int? _channelCount;
+  int _eqRetryLevel = 0; // 0 = full chain, 1 = minimal 5-band core, 2 = flat for current track only
 
   @override
   ActiveAudioState build() {
@@ -121,14 +124,27 @@ class AudioPlaybackNotifier extends Notifier<ActiveAudioState> {
       _player = p;
       _initialized = true;
 
-      unawaited(p.setVolume(state.volume));
       if (p.platform is NativePlayer) {
         final native = p.platform as NativePlayer;
         unawaited(native.setProperty('vid', 'no'));
         unawaited(native.setProperty('volume-max', '200'));
+        unawaited(native.setProperty('replaygain-clip', 'no'));
         unawaited(native.setProperty('af', ''));
       }
+      unawaited(p.setVolume(ref.read(audioDspProvider).effectivePlaybackVolume(state.volume)));
 
+      _subs.add(p.stream.audioParams.listen((params) {
+        if (_disposed) return;
+        final nextSr = params.sampleRate;
+        final nextCh = params.channelCount;
+        final changed = (nextSr != null && nextSr > 0 && nextSr != _sampleRateHz) ||
+            (nextCh != null && nextCh > 0 && nextCh != _channelCount);
+        if (nextSr != null && nextSr > 0) _sampleRateHz = nextSr;
+        if (nextCh != null && nextCh > 0) _channelCount = nextCh;
+        if (changed) {
+          unawaited(applyDspSettings(ref.read(audioDspProvider), resetRetry: false));
+        }
+      }));
       _subs.add(p.stream.playing.listen((playing) {
         if (_disposed) return;
         state = state.copyWith(isPlaying: playing, isLoading: false);
@@ -176,8 +192,9 @@ class AudioPlaybackNotifier extends Notifier<ActiveAudioState> {
         final lower = err.toLowerCase();
         if (lower.contains('lavfi') ||
             lower.contains('audio filter') ||
+            lower.contains('equalizer') ||
             RegExp(r'\b(af|filter)\b').hasMatch(lower)) {
-          _fallbackToDirectOutput();
+          unawaited(_retryCompatibleEq());
           return;
         }
         state = state.copyWith(errorMessage: err, isLoading: false);
@@ -193,23 +210,28 @@ class AudioPlaybackNotifier extends Notifier<ActiveAudioState> {
     }
   }
 
-  Future<void> _fallbackToDirectOutput() async {
+  /// Transient self-healing fallback if an unusual track or ROM rejects a complex
+  /// equalizer chain. Never mutates or disables the user's saved DSP settings.
+  Future<void> _retryCompatibleEq() async {
     final p = _player;
-    if (p != null && p.platform is NativePlayer) {
+    if (p == null || p.platform is! NativePlayer || _disposed) return;
+    final native = p.platform as NativePlayer;
+    if (_eqRetryLevel == 0) {
+      _eqRetryLevel = 1;
       try {
-        await (p.platform as NativePlayer).setProperty('af', '');
+        final fallbackChain = ref.read(audioDspProvider).toMpvAudioFilterChain(
+              sampleRateHz: _sampleRateHz,
+              channelCount: _channelCount,
+              minimalFallback: true,
+            );
+        await native.setProperty('af', fallbackChain);
+        return;
       } catch (_) {}
     }
-    if (_disposed) return;
-    final cur = ref.read(audioDspProvider);
-    if (!cur.safeDirectAudio) {
-      await ref.read(audioDspProvider.notifier).update(cur.copyWith(safeDirectAudio: true));
-    }
-    if (!_disposed) {
-      state = state.copyWith(
-        errorMessage: 'Audio effects disabled automatically for compatibility on this device.',
-      );
-    }
+    _eqRetryLevel = 2;
+    try {
+      await native.setProperty('af', '');
+    } catch (_) {}
   }
 
   Future<void> _activateAudioSession() async {
@@ -257,7 +279,9 @@ class AudioPlaybackNotifier extends Notifier<ActiveAudioState> {
       final restoreVol = _preDuckVolume;
       if (restoreVol != null) {
         _preDuckVolume = null;
-        unawaited(_player?.setVolume(restoreVol.clamp(0.0, 200.0)));
+        unawaited(
+          _player?.setVolume(ref.read(audioDspProvider).effectivePlaybackVolume(restoreVol)),
+        );
       }
       if (_resumeAfterTransientInterruption && state.current != null && !state.isPlaying) {
         _resumeAfterTransientInterruption = false;
@@ -273,6 +297,7 @@ class AudioPlaybackNotifier extends Notifier<ActiveAudioState> {
     _seekGuardUntil = null;
     _resumeAfterTransientInterruption = false;
     _preDuckVolume = null;
+    _eqRetryLevel = 0;
     _ensurePlayer();
     await _activateAudioSession();
     if (_disposed || token != _trackToken) return;
@@ -322,7 +347,6 @@ class AudioPlaybackNotifier extends Notifier<ActiveAudioState> {
 
     try {
       await applyDspSettings(ref.read(audioDspProvider));
-      await p.setVolume(state.volume);
       final bridge = ref.read(nativeMediaBridgeProvider);
       final targetUri = await bridge.resolvePlayablePath(
         track.file.uri,
@@ -349,22 +373,33 @@ class AudioPlaybackNotifier extends Notifier<ActiveAudioState> {
     }
   }
 
-  Future<void> applyDspSettings(AudioDspSettings dsp) async {
+  /// Applies active sound profile DSP using universal equalizer-only libmpv filters,
+  /// native volume headroom/preamp scaling, and built-in ReplayGain/downmix leveling.
+  Future<void> applyDspSettings(AudioDspSettings dsp, {bool resetRetry = true}) async {
     final p = _player;
-    if (p == null || p.platform is! NativePlayer) return;
+    if (p == null) return;
+    if (resetRetry) _eqRetryLevel = 0;
+    await p.setVolume(dsp.effectivePlaybackVolume(state.volume));
+    if (p.platform is! NativePlayer) return;
     final native = p.platform as NativePlayer;
     try {
-      final boosted = state.volume > 100.5;
-      final chain = (dsp.hasActiveFilters || boosted)
-          ? dsp.toMpvAudioFilterChain(forceLimiter: boosted)
+      final useMinimal = _eqRetryLevel == 1;
+      final skipChain = _eqRetryLevel >= 2;
+      final chain = (!skipChain && dsp.enabled && !dsp.safeDirectAudio)
+          ? dsp.toMpvAudioFilterChain(
+              sampleRateHz: _sampleRateHz,
+              channelCount: _channelCount,
+              minimalFallback: useMinimal,
+            )
           : '';
       await native.setProperty('af', chain);
       await native.setProperty('gapless-audio', dsp.gaplessPlayback ? 'yes' : 'no');
-      await native.setProperty('replaygain', dsp.replayGain ? 'track' : 'no');
+      final normalize = dsp.enabled && !dsp.safeDirectAudio && dsp.loudnessNormalization;
+      final useRg = dsp.enabled && !dsp.safeDirectAudio && (dsp.replayGain || dsp.loudnessNormalization);
+      await native.setProperty('replaygain', useRg ? 'track' : 'no');
+      await native.setProperty('audio-normalize-downmix', normalize ? 'yes' : 'no');
     } catch (_) {
-      try {
-        await native.setProperty('af', '');
-      } catch (_) {}
+      await _retryCompatibleEq();
     }
   }
 
@@ -415,14 +450,10 @@ class AudioPlaybackNotifier extends Notifier<ActiveAudioState> {
   }
 
   Future<void> setVolume(double vol0to200) async {
-    final prevBoosted = state.volume > 100.5;
     final clamped = vol0to200.clamp(0.0, 200.0);
-    final nextBoosted = clamped > 100.5;
     state = state.copyWith(volume: clamped);
-    await _player?.setVolume(clamped);
-    if (prevBoosted != nextBoosted) {
-      await applyDspSettings(ref.read(audioDspProvider));
-    }
+    final dsp = ref.read(audioDspProvider);
+    await _player?.setVolume(dsp.effectivePlaybackVolume(clamped));
   }
 
   Future<void> seek(Duration target) async {

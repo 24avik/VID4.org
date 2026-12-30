@@ -17,29 +17,59 @@ void main() {
     expect(props['contrast'], '14');
   });
 
-  test('AudioDspSettings interpolates 10->20 bands, defaults to safe direct output, and builds lavfi when enabled', () {
-    final dsp = const AudioDspSettings().applyPreset(EqPreset.builtIn.firstWhere((p) => p.name == 'Deep Bass'));
+  test('AudioDspSettings uses universal equalizer-only lavfi, Nyquist guards, and native headroom volume', () {
+    const base = AudioDspSettings();
+    expect(base.safeDirectAudio, isFalse);
+    expect(base.limiterEnabled, isTrue);
+
+    final dsp = base.applyPreset(EqPreset.builtIn.firstWhere((p) => p.name == 'Deep Bass'));
     expect(dsp.bands10.length, 10);
     expect(dsp.bands20.length, 20);
     expect(dsp.effectivePreampDb, lessThan(0.0)); // automatic headroom attenuation
-    expect(dsp.toMpvAudioFilterChain(), isEmpty); // safe direct mode prevents silent filter errors by default
+    expect(dsp.effectivePlaybackVolume(100.0), lessThan(100.0)); // applied natively via volume
+    expect(dsp.effectivePlaybackVolume(200.0), lessThanOrEqualTo(185.0)); // soft ceiling when boosted
 
     final filterChain = dsp
         .copyWith(
-          safeDirectAudio: false,
-          limiterEnabled: true,
           use20Bands: true,
           bassBoost: 0.5,
           virtualSurround: 0.3,
+          stereoBalance: 0.4,
+          loudnessNormalization: true,
         )
-        .toMpvAudioFilterChain();
+        .toMpvAudioFilterChain(sampleRateHz: 48000, channelCount: 2);
     expect(filterChain, startsWith('lavfi=['));
     expect(filterChain, contains('equalizer=f='));
-    expect(filterChain, contains('alimiter=limit=0.94'));
+    expect(filterChain, contains(':c=FL'));
+    // Must NEVER emit filters stripped from media_kit_libs_android_video libmpv.so:
+    for (final forbidden in ['volume=', 'bass=', 'extrastereo=', 'dynaudnorm=', 'alimiter=', 'pan=']) {
+      expect(filterChain.contains(forbidden), isFalse, reason: 'Unexpected missing filter: $forbidden');
+    }
 
-    // When volume boost > 100%, soft limiter protects speakers even in safeDirectAudio mode.
-    final boostChain = const AudioDspSettings().toMpvAudioFilterChain(forceLimiter: true);
-    expect(boostChain, 'lavfi=[alimiter=limit=0.94:attack=5:release=50]');
+    // Bypass mode emits an empty filter chain and preserves raw volume.
+    final bypassed = dsp.copyWith(safeDirectAudio: true);
+    expect(bypassed.toMpvAudioFilterChain(), isEmpty);
+    expect(bypassed.effectivePlaybackVolume(120.0), 120.0);
+
+    // Low sample-rate voice notes skip bands >= sampleRate * 0.45 and mono skips :c=FL/:c=FR.
+    final lowSrChain = dsp
+        .copyWith(stereoBalance: 0.5)
+        .toMpvAudioFilterChain(sampleRateHz: 16000, channelCount: 1);
+    expect(lowSrChain, isNot(contains('f=8000')));
+    expect(lowSrChain, isNot(contains('f=16000')));
+    expect(lowSrChain, isNot(contains('f=10000')));
+    expect(lowSrChain, isNot(contains(':c=FL')));
+
+    // Minimal 5-band core fallback emits at most 5 equalizer nodes.
+    final minimal = dsp.toMpvAudioFilterChain(minimalFallback: true);
+    final eqMatches = RegExp(r'equalizer=').allMatches(minimal).length;
+    expect(eqMatches, inInclusiveRange(1, 5));
+
+    // When flat/balanced with only loudnessNormalization, af stays empty (handled natively).
+    expect(
+      const AudioDspSettings(loudnessNormalization: true).toMpvAudioFilterChain(forceLimiter: true),
+      isEmpty,
+    );
   });
 
   test('LyricLine parses LRC timestamps sorted ascending', () {

@@ -861,69 +861,167 @@ class MediaRepository {
         );
   }
 
-  /// Upserts scanned items from MediaStore/PhotoKit/SAF/FilePicker into Drift SQLite.
+  /// High-speed batched upsert from MediaStore/PhotoKit/SAF/FilePicker into Drift SQLite.
+  /// Pre-fetches existing rows once inside a transaction, skips unchanged items on repeat scans,
+  /// and executes inserts/updates/metadata writes in Drift batches.
   Future<void> upsertScannedItems(List<NativeScanItem> items) async {
     if (items.isEmpty) return;
     await _db.transaction(() async {
+      final existingRows = await _db.select(_db.mediaFiles).get();
+      final byExternalId = <String, MediaFile>{};
+      final byUri = <String, MediaFile>{};
+      for (final row in existingRows) {
+        byExternalId[row.externalId] = row;
+        if (row.uri.isNotEmpty) {
+          byUri[row.uri] = row;
+        }
+      }
+
+      final toInsert = <MediaFilesCompanion>[];
+      final insertMetaByExtId = <String, NativeScanItem>{};
+      final toUpdate = <(int, MediaFilesCompanion)>[];
+      final metaToUpsert = <MediaMetadataCompanion>[];
+      final seenExtIds = <String>{};
+
       for (final item in items) {
+        if (item.externalId.isEmpty || !seenExtIds.add(item.externalId)) continue;
         final isDownload = item.folderPath.toLowerCase().contains('download');
-        final existingByExt = await (_db.select(_db.mediaFiles)
-              ..where((t) => t.externalId.equals(item.externalId)))
-            .getSingleOrNull();
-        final existing = existingByExt ??
-            (item.uri.isNotEmpty
-                ? await (_db.select(_db.mediaFiles)
-                      ..where((t) => t.uri.equals(item.uri))
-                      ..limit(1))
-                    .getSingleOrNull()
-                : null);
-        final int mediaId;
+        final existing = byExternalId[item.externalId] ??
+            (item.uri.isNotEmpty ? byUri[item.uri] : null);
+
         if (existing == null) {
-          mediaId = await _db.into(_db.mediaFiles).insert(
-                MediaFilesCompanion.insert(
-                  externalId: item.externalId,
-                  uri: item.uri,
-                  contentUri: Value(item.contentUri),
-                  mediaType: item.mediaType,
-                  fileName: item.fileName,
-                  title: item.title,
-                  format: item.format,
-                  mimeType: Value(item.mimeType),
-                  folderPath: item.folderPath,
-                  folderName: item.folderName,
-                  fileSize: Value(item.fileSize),
-                  durationMs: Value(item.durationMs),
-                  width: Value(item.width),
-                  height: Value(item.height),
-                  dateModifiedMs: Value(item.dateModifiedMs),
-                  dateAddedMs: Value(item.dateAddedMs),
-                  isDownload: Value(isDownload),
-                ),
-              );
-        } else {
-          mediaId = existing.id;
-          await (_db.update(_db.mediaFiles)..where((t) => t.id.equals(existing.id))).write(
-            MediaFilesCompanion(
-              uri: Value(item.uri),
+          toInsert.add(
+            MediaFilesCompanion.insert(
+              externalId: item.externalId,
+              uri: item.uri,
               contentUri: Value(item.contentUri),
+              mediaType: item.mediaType,
+              fileName: item.fileName,
+              title: item.title,
+              format: item.format,
+              mimeType: Value(item.mimeType),
+              folderPath: item.folderPath,
+              folderName: item.folderName,
               fileSize: Value(item.fileSize),
-              durationMs: Value(item.durationMs > 0 ? item.durationMs : existing.durationMs),
-              width: Value(item.width > 0 ? item.width : existing.width),
-              height: Value(item.height > 0 ? item.height : existing.height),
+              durationMs: Value(item.durationMs),
+              width: Value(item.width),
+              height: Value(item.height),
               dateModifiedMs: Value(item.dateModifiedMs),
-              isMissing: const Value(false),
+              dateAddedMs: Value(item.dateAddedMs),
+              isDownload: Value(isDownload),
             ),
           );
+          if (item.artist != null || item.album != null) {
+            insertMetaByExtId[item.externalId] = item;
+          }
+          if (item.uri.isNotEmpty) {
+            // Mark URI as seen so a later item with a different externalId won't double-insert.
+            byUri.putIfAbsent(
+              item.uri,
+              () => MediaFile(
+                id: -1,
+                externalId: item.externalId,
+                uri: item.uri,
+                contentUri: item.contentUri,
+                mediaType: item.mediaType,
+                fileName: item.fileName,
+                title: item.title,
+                format: item.format,
+                mimeType: item.mimeType,
+                folderPath: item.folderPath,
+                folderName: item.folderName,
+                fileSize: item.fileSize,
+                durationMs: item.durationMs,
+                width: item.width,
+                height: item.height,
+                dateModifiedMs: item.dateModifiedMs,
+                dateAddedMs: item.dateAddedMs,
+                isPrivate: false,
+                isDownload: isDownload,
+                isMissing: false,
+              ),
+            );
+          }
+        } else if (existing.id > 0) {
+          final nextDuration = item.durationMs > 0 ? item.durationMs : existing.durationMs;
+          final nextWidth = item.width > 0 ? item.width : existing.width;
+          final nextHeight = item.height > 0 ? item.height : existing.height;
+          final unchanged = existing.uri == item.uri &&
+              existing.contentUri == item.contentUri &&
+              existing.fileSize == item.fileSize &&
+              existing.durationMs == nextDuration &&
+              existing.width == nextWidth &&
+              existing.height == nextHeight &&
+              existing.dateModifiedMs == item.dateModifiedMs &&
+              !existing.isMissing;
+          if (!unchanged) {
+            toUpdate.add((
+              existing.id,
+              MediaFilesCompanion(
+                uri: Value(item.uri),
+                contentUri: Value(item.contentUri),
+                fileSize: Value(item.fileSize),
+                durationMs: Value(nextDuration),
+                width: Value(nextWidth),
+                height: Value(nextHeight),
+                dateModifiedMs: Value(item.dateModifiedMs),
+                isMissing: const Value(false),
+              ),
+            ));
+          }
+          if (item.artist != null || item.album != null) {
+            metaToUpsert.add(
+              MediaMetadataCompanion.insert(
+                mediaId: Value(existing.id),
+                artist: Value(item.artist),
+                album: Value(item.album),
+              ),
+            );
+          }
         }
-        if (item.artist != null || item.album != null) {
-          await _db.into(_db.mediaMetadata).insertOnConflictUpdate(
+      }
+
+      if (toInsert.isNotEmpty) {
+        await _db.batch((batch) {
+          batch.insertAll(_db.mediaFiles, toInsert, mode: InsertMode.insertOrIgnore);
+        });
+      }
+
+      if (toUpdate.isNotEmpty) {
+        await _db.batch((batch) {
+          for (final (id, companion) in toUpdate) {
+            batch.update(_db.mediaFiles, companion, where: (t) => t.id.equals(id));
+          }
+        });
+      }
+
+      if (insertMetaByExtId.isNotEmpty) {
+        final extIds = insertMetaByExtId.keys.toList();
+        const chunkSize = 400;
+        for (var i = 0; i < extIds.length; i += chunkSize) {
+          final slice = extIds.skip(i).take(chunkSize).toList();
+          final inserted = await (_db.select(_db.mediaFiles)
+                ..where((t) => t.externalId.isIn(slice)))
+              .get();
+          for (final row in inserted) {
+            final src = insertMetaByExtId[row.externalId];
+            if (src != null) {
+              metaToUpsert.add(
                 MediaMetadataCompanion.insert(
-                  mediaId: Value(mediaId),
-                  artist: Value(item.artist),
-                  album: Value(item.album),
+                  mediaId: Value(row.id),
+                  artist: Value(src.artist),
+                  album: Value(src.album),
                 ),
               );
+            }
+          }
         }
+      }
+
+      if (metaToUpsert.isNotEmpty) {
+        await _db.batch((batch) {
+          batch.insertAllOnConflictUpdate(_db.mediaMetadata, metaToUpsert);
+        });
       }
     });
   }

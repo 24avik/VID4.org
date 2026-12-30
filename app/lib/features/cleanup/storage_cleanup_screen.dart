@@ -98,8 +98,8 @@ class _StorageCleanupScreenState extends ConsumerState<StorageCleanupScreen>
       final result = await ref.read(nativeMediaBridgeProvider).scanCleanup(payload);
       final elapsed = DateTime.now().difference(startedAt).inMilliseconds;
       // Brief minimum pacing so the 3-step transition reads cleanly without stalling fast scans.
-      if (elapsed < 450) {
-        await Future<void>.delayed(Duration(milliseconds: 450 - elapsed));
+      if (elapsed < 250) {
+        await Future<void>.delayed(Duration(milliseconds: 250 - elapsed));
       }
       if (!mounted) return;
       setState(() {

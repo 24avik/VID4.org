@@ -8,10 +8,10 @@
 
   <p>
     <a href="https://github.com/24avik/VID4.org/raw/main/releases/Vid4.org-release.apk">
-      <img src="https://img.shields.io/badge/Download_APK-v1.0.27_(35.9_MB)-E11D48?style=for-the-badge&logo=android&logoColor=white" alt="Download Vid4.org v1.0.27 APK" />
+      <img src="https://img.shields.io/badge/Download_APK-v1.0.28_(35.9_MB)-E11D48?style=for-the-badge&logo=android&logoColor=white" alt="Download Vid4.org v1.0.28 APK" />
     </a>
-    <a href="https://github.com/24avik/VID4.org/releases/tag/v1.0.27">
-      <img src="https://img.shields.io/badge/Release-v1.0.27-18181B?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Release v1.0.27" />
+    <a href="https://github.com/24avik/VID4.org/releases/tag/v1.0.28">
+      <img src="https://img.shields.io/badge/Release-v1.0.28-18181B?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Release v1.0.28" />
     </a>
   </p>
 
@@ -43,10 +43,10 @@ Vid4.org is a clean, ad-free, open-source media player designed around an AMOLED
 
 | Release | Package ID | ABIs | Size | Min / Target Android |
 | :--- | :--- | :--- | :--- | :--- |
-| **[Vid4.org v1.0.27](https://github.com/24avik/VID4.org/raw/main/releases/Vid4.org-release.apk)** *(Build 2028)* | `org.vid4.player` | `arm64-v8a`, `armeabi-v7a` | `35.9 MB` (`34.2 MiB`) | Android 7.0 (API 24) / API 36 |
+| **[Vid4.org v1.0.28](https://github.com/24avik/VID4.org/raw/main/releases/Vid4.org-release.apk)** *(Build 2029)* | `org.vid4.player` | `arm64-v8a`, `armeabi-v7a` | `35.9 MB` (`34.2 MiB`) | Android 7.0 (API 24) / API 36 |
 
 **Checksums (verify after download)**
-- **APK SHA-256:** `48c14463c8a8b8d96f0ed28607361adc668ecf80b16fa34c0087aa82f85628e8`
+- **APK SHA-256:** `7e31f4de306998d19794c5078fb697f733cecd0e617c642e7f6b680758864b83`
 - **Signing Cert:** `CN=Vid4.org, O=Vid4.org, C=IN` *(APK Signature Scheme v2)*
 - **Cert SHA-256:** `66:77:A4:69:F3:40:56:F5:9E:CD:B4:5A:82:B6:6E:86:5E:66:5A:5B:B9:D0:50:A0:37:9F:C9:69:57:89:BA:16`
 
@@ -54,13 +54,14 @@ Vid4.org is a clean, ad-free, open-source media player designed around an AMOLED
 >
 > **Upgrade note:** If you previously installed an older *debug-signed* build of `org.vid4.player`, uninstall it once before installing this release-signed APK.
 
-### What's New in v1.0.27
-- **Camera-aligned Dynamic Island** — native Android floating overlay with 3 states (**Docked** / **Compact** / **Expanded**), custom vector controls with ripples, interactive seek bar, idle camera docking, and one-tap **Preview on Screen**.
-- **Audio Focus auto-pause** — automatically pauses playback when another app starts playing sound (YouTube, Reels, Spotify, calls) or headphones disconnect.
-- **Smooth timeline scrubbing** — deferred local scrubbing with a `550 ms` seek-settle guard and tabular timestamps (zero audio stutter while dragging).
-- **Android "Open with" integration** — registered `ACTION_VIEW` filters for `video/*`, `audio/*`, container MIME types, and file extensions; cold and warm launches open straight into the player.
-- **Favorites & action polish** — live heart state sync on active audio/video players and queues, **Add to playlist** in Music, `content://` share resolution, and auto-dismissing notifications.
-- **Sound & Equalizer fixes** — trailing `180 ms` debounce, draft-buffered Bass/Clarity/Boost sliders, octave EQ Q widths, and synced Direct Audio Mode across audio and video.
+### What's New in v1.0.28
+- **Universal cross-device Audio DSP** — rebuilt the libmpv filter chain to use strictly `equalizer` biquad nodes (the filter compiled into Android `libmpv.so`), eliminating the *"Audio effects disabled automatically for compatibility"* error across all Android devices.
+- **Full sound controls everywhere** — Bass Boost, Surround stage voicing, Stereo Balance (channel-scoped on stereo+ tracks, skipped on mono), Nyquist-safe filtering for low sample-rate voice notes (`8–22 kHz`), native `volume` preamp & anti-clipping headroom (with `200%` boost), and native ReplayGain / multichannel downmix leveling, plus a transient per-track 5-band self-healing retry.
+- **Much faster media & SAF scanning** — parallelized `MediaStore` + storage root scans, SQL-filtered `MediaStore.Files` queries, single-cursor SAF folder scanning, skipped thumbnail/cache directories, removed per-row `File.exists()` and blocking `MediaMetadataRetriever` crawl calls, batched Drift SQLite upserts with WAL mode + URI index, and capped Storage Cleanup header probes.
+- **Gradle mirror hardening** — added Google's Maven Central mirror to subproject `buildscript` repositories and prioritized Flutter's engine repository ahead of Maven Central to avoid `HTTP 429` build failures.
+
+### Previous highlights (`v1.0.27`)
+- Camera-aligned 3-state Dynamic Island overlay, Audio Focus auto-pause, smooth deferred timeline scrubbing, Android **Open with** (`ACTION_VIEW`) integration, live Favorites sync, and auto-dismissing SnackBars.
 
 ---
 
@@ -123,7 +124,7 @@ Vid4.org is a clean, ad-free, open-source media player designed around an AMOLED
 ```text
 VID4.org/
 ├── releases/
-│   └── Vid4.org-release.apk              # Signed Android release APK (v1.0.27+2028)
+│   └── Vid4.org-release.apk              # Signed Android release APK (v1.0.28+2029)
 ├── app/                                  # Flutter 3.50 (Android + iOS)
 │   ├── assets/images/vid4_logo.png       # Canonical Vid4.org app mark
 │   ├── android/app/src/main/kotlin/org/vid4/player/
@@ -144,7 +145,7 @@ VID4.org/
 │   │   ├── state/                        # Riverpod providers & media_kit controllers
 │   │   └── features/                     # Home, Videos, Music, Folders, Playlists, Vault,
 │   │                                     # Players, Equalizer, Cleanup, Trash & Settings
-│   └── test/                             # Unit & widget test suite (34 tests)
+│   └── test/                             # Unit & widget test suite (35 tests)
 ├── backend/                              # Optional standalone Go + MySQL API (not required)
 │   ├── cmd/server/main.go
 │   ├── migrations/001_initial_schema.sql

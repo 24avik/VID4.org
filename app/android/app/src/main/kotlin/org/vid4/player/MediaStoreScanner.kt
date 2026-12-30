@@ -3,24 +3,27 @@ package org.vid4.player
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 
 /**
- * Discovers ALL accessible videos and audio across the entire Android device:
+ * High-speed media scanner covering ALL accessible Android storage locations:
  * 1. MediaStore.Video.Media & MediaStore.Audio.Media (all volumes including SD cards)
- * 2. MediaStore.Files extension fallback (catches MKV, AVI, FLV, TS, M4V, WMV, Opus, FLAC
- *    that some OEM MediaStore indexers miss or tag as MEDIA_TYPE_NONE)
- * 3. Direct walk of readable shared storage roots (internal storage + SD cards +
- *    DCIM, Movies, Download, Music, Recordings, WhatsApp/Telegram media in Android/media)
- *    skipping inaccessible app-private sandboxes (Android/data, Android/obb).
- * 4. Storage Access Framework (SAF) tree URIs picked by the user.
+ * 2. SQL-filtered MediaStore.Files extension fallback (only pulls media rows over Binder IPC)
+ * 3. Direct storage crawl skipping thumbnails/caches/Android/data/Android/obb without blocking
+ *    on synchronous MediaMetadataRetriever calls
+ * 4. Fast single-cursor SAF tree scanner (with DocumentFile fallback for unusual providers)
+ *
+ * Independent queries run concurrently so large libraries index in a fraction of a second.
  */
 class MediaStoreScanner(private val context: Context) {
 
@@ -29,6 +32,19 @@ class MediaStoreScanner(private val context: Context) {
     )
     private val audioExtensions = setOf(
         "mp3", "aac", "m4a", "flac", "wav", "ogg", "opus", "wma", "alac", "aiff", "amr", "ape",
+    )
+    private val skipDirNames = setOf(
+        ".thumbnails",
+        ".trash",
+        ".trashed",
+        "lost.dir",
+        "code_cache",
+        "cache",
+        ".cache",
+        "stickers",
+        "whatsapp stickers",
+        "telegram stickers",
+        ".statuses",
     )
 
     fun getPermissionState(): Map<String, Any> {
@@ -104,21 +120,13 @@ class MediaStoreScanner(private val context: Context) {
     }
 
     fun scanAllMedia(): Map<String, Any> {
-        // Deduplicate by normalized lowercase absolute path OR contentUri so MediaStore + File walk never double-count.
-        val itemsByKey = LinkedHashMap<String, Map<String, Any?>>()
         val inaccessible = mutableListOf<Map<String, String>>()
         val allFiles = hasAllFilesAccess()
         val hasVideo = allFiles || hasFullVideoPermission() || isPartialVisualAccessGranted()
         val hasAudio = allFiles || hasFullAudioPermission()
         val partialAccess = !allFiles && isPartialVisualAccessGranted()
 
-        if (hasVideo) {
-            safeQuery("MediaStore Videos", inaccessible) {
-                for (entry in queryVideos()) {
-                    itemsByKey[dedupeKey(entry)] = entry
-                }
-            }
-        } else {
+        if (!hasVideo) {
             inaccessible.add(
                 mapOf(
                     "location" to "Device Videos",
@@ -126,14 +134,7 @@ class MediaStoreScanner(private val context: Context) {
                 )
             )
         }
-
-        if (hasAudio) {
-            safeQuery("MediaStore Audio", inaccessible) {
-                for (entry in queryAudio()) {
-                    itemsByKey[dedupeKey(entry)] = entry
-                }
-            }
-        } else {
+        if (!hasAudio) {
             inaccessible.add(
                 mapOf(
                     "location" to "Device Music & Audio",
@@ -142,35 +143,101 @@ class MediaStoreScanner(private val context: Context) {
             )
         }
 
-        // Fallback query on MediaStore.Files catches .mkv/.avi/.flv/.ts/.wmv/.opus not classified by OEM indexers.
+        var videoItems: List<Map<String, Any?>> = emptyList()
+        var audioItems: List<Map<String, Any?>> = emptyList()
+        var fallbackItems: List<Map<String, Any?>> = emptyList()
+        var walkItems: List<Map<String, Any?>> = emptyList()
+
         if (hasVideo || hasAudio) {
-            safeQuery("Extended Media Index", inaccessible) {
-                for (entry in queryFilesFallback(includeVideo = hasVideo, includeAudio = hasAudio)) {
-                    val key = dedupeKey(entry)
-                    if (!itemsByKey.containsKey(key)) {
-                        itemsByKey[key] = entry
+            val pool = Executors.newFixedThreadPool(3)
+            try {
+                val vidFuture = if (hasVideo) {
+                    pool.submit(Callable {
+                        safeCollect("MediaStore Videos") { queryVideos() }
+                    })
+                } else null
+
+                val audFuture = if (hasAudio) {
+                    pool.submit(Callable {
+                        safeCollect("MediaStore Audio") { queryAudio() }
+                    })
+                } else null
+
+                val filesFuture = pool.submit(Callable {
+                    safeCollect("Extended Media Index") {
+                        queryFilesFallback(includeVideo = hasVideo, includeAudio = hasAudio)
                     }
+                })
+
+                val walkFuture = pool.submit(Callable {
+                    safeCollect("Device Storage Folders") {
+                        val crawled = mutableListOf<Map<String, Any?>>()
+                        for (root in storageRoots()) {
+                            walkDirectory(
+                                dir = root,
+                                includeVideo = hasVideo,
+                                includeAudio = hasAudio,
+                                allowHidden = allFiles,
+                                depth = 0,
+                                maxDepth = 8,
+                                out = crawled,
+                            )
+                        }
+                        crawled
+                    }
+                })
+
+                vidFuture?.get()?.let { (items, err) ->
+                    videoItems = items
+                    if (err != null) inaccessible.add(err)
                 }
+                audFuture?.get()?.let { (items, err) ->
+                    audioItems = items
+                    if (err != null) inaccessible.add(err)
+                }
+                filesFuture.get().let { (items, err) ->
+                    fallbackItems = items
+                    if (err != null) inaccessible.add(err)
+                }
+                walkFuture.get().let { (items, err) ->
+                    walkItems = items
+                    if (err != null) inaccessible.add(err)
+                }
+            } finally {
+                pool.shutdownNow()
             }
         }
 
-        // Direct storage crawl discovers folders skipped by MediaStore (Telegram, WhatsApp in Android/media,
-        // USB/SD roots, custom folders, .nomedia bypass only for user-enabled All Files Access).
-        if (allFiles || hasVideo || hasAudio) {
-            safeQuery("Device Storage Folders", inaccessible) {
-                for (root in storageRoots()) {
-                    walkDirectory(
-                        dir = root,
-                        includeVideo = hasVideo,
-                        includeAudio = hasAudio,
-                        allowHidden = allFiles,
-                        depth = 0,
-                        maxDepth = 8,
-                        out = itemsByKey,
-                    )
-                }
-            }
+        // Merge deterministically: rich MediaStore Video/Audio rows first, then filtered
+        // MediaStore.Files rows, then direct filesystem crawl entries.
+        val items = ArrayList<Map<String, Any?>>(
+            videoItems.size + audioItems.size + fallbackItems.size / 2
+        )
+        val seenPaths = HashSet<String>(videoItems.size + audioItems.size + 64)
+        val seenContentUris = HashSet<String>(videoItems.size + audioItems.size + 64)
+
+        fun addIfNew(entry: Map<String, Any?>) {
+            val uri = (entry["uri"] as? String ?: "").trim()
+            val cUri = (entry["contentUri"] as? String ?: "").trim()
+            val pathKey = if (uri.startsWith("/")) uri.lowercase(Locale.ROOT) else ""
+            val contentKey = if (cUri.isNotEmpty()) cUri.lowercase(Locale.ROOT) else ""
+            val fallbackKey = if (pathKey.isEmpty() && contentKey.isEmpty()) {
+                "${entry["fileName"]}:${entry["fileSize"]}".lowercase(Locale.ROOT)
+            } else ""
+
+            if (pathKey.isNotEmpty() && seenPaths.contains(pathKey)) return
+            if (contentKey.isNotEmpty() && seenContentUris.contains(contentKey)) return
+            if (fallbackKey.isNotEmpty() && !seenPaths.add(fallbackKey)) return
+
+            if (pathKey.isNotEmpty()) seenPaths.add(pathKey)
+            if (contentKey.isNotEmpty()) seenContentUris.add(contentKey)
+            items.add(entry)
         }
+
+        for (entry in videoItems) addIfNew(entry)
+        for (entry in audioItems) addIfNew(entry)
+        for (entry in fallbackItems) addIfNew(entry)
+        for (entry in walkItems) addIfNew(entry)
 
         if (!allFiles && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             inaccessible.add(
@@ -181,7 +248,6 @@ class MediaStoreScanner(private val context: Context) {
             )
         }
 
-        val items = itemsByKey.values.toList()
         return mapOf(
             "items" to items,
             "inaccessibleLocations" to inaccessible,
@@ -196,10 +262,112 @@ class MediaStoreScanner(private val context: Context) {
     /** Scans a user-selected Android Storage Access Framework (SAF) tree URI recursively. */
     fun scanSafTree(treeUriString: String): List<Map<String, Any?>> {
         val treeUri = Uri.parse(treeUriString)
-        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
+        val rootDocId = try {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        } catch (_: Throwable) {
+            null
+        }
         val found = mutableListOf<Map<String, Any?>>()
+        if (rootDocId != null) {
+            val ok = walkSafFast(treeUri, rootDocId, baseNameOf(rootDocId).ifEmpty { "Selected Folder" }, 0, 6, found)
+            if (ok) return found
+            found.clear()
+        }
+        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
         walkDocumentFile(root, root.name ?: "Selected Folder", 0, 6, found)
         return found
+    }
+
+    /**
+     * Queries each SAF directory with a single ContentResolver.query() instead of
+     * DocumentFile.listFiles(), avoiding 4–5 Binder IPC round-trips per file.
+     */
+    private fun walkSafFast(
+        treeUri: Uri,
+        parentDocId: String,
+        folderLabel: String,
+        depth: Int,
+        maxDepth: Int,
+        out: MutableList<Map<String, Any?>>,
+    ): Boolean {
+        if (depth > maxDepth) return true
+        val childrenUri = try {
+            DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        } catch (_: Throwable) {
+            return false
+        }
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
+        val subDirs = mutableListOf<Pair<String, String>>()
+        val queried = try {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                val modCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+
+                while (cursor.moveToNext()) {
+                    if (idCol < 0 || nameCol < 0) continue
+                    val docId = cursor.getString(idCol) ?: continue
+                    val name = cursor.getString(nameCol) ?: continue
+                    val mime = if (mimeCol >= 0 && !cursor.isNull(mimeCol)) cursor.getString(mimeCol) ?: "" else ""
+
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        val lowerName = name.lowercase(Locale.ROOT)
+                        if (name.startsWith(".") || skipDirNames.contains(lowerName)) continue
+                        subDirs.add(docId to name)
+                        continue
+                    }
+
+                    val ext = extensionOf(name)
+                    val mediaType = when {
+                        videoExtensions.contains(ext) || mime.startsWith("video/") -> "video"
+                        audioExtensions.contains(ext) || mime.startsWith("audio/") -> "audio"
+                        else -> continue
+                    }
+                    val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
+                    if (size <= 0L) continue
+                    val modMs = if (modCol >= 0 && !cursor.isNull(modCol)) cursor.getLong(modCol) else 0L
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString()
+
+                    out.add(
+                        mapOf(
+                            "externalId" to "saf_${docUri.hashCode().toUInt()}_$size",
+                            "uri" to docUri,
+                            "contentUri" to docUri,
+                            "mediaType" to mediaType,
+                            "fileName" to name,
+                            "title" to titleOf(name),
+                            "format" to ext,
+                            "mimeType" to mime.ifEmpty { "$mediaType/$ext" },
+                            "folderPath" to childrenUri.toString(),
+                            "folderName" to folderLabel,
+                            "fileSize" to size,
+                            "durationMs" to 0L,
+                            "width" to 0,
+                            "height" to 0,
+                            "dateModifiedMs" to modMs,
+                            "dateAddedMs" to modMs,
+                        )
+                    )
+                }
+                true
+            } ?: false
+        } catch (_: Throwable) {
+            return false
+        }
+        if (!queried) return false
+
+        for ((subId, subName) in subDirs) {
+            walkSafFast(treeUri, subId, subName, depth + 1, maxDepth, out)
+        }
+        return true
     }
 
     private fun walkDocumentFile(
@@ -218,30 +386,33 @@ class MediaStoreScanner(private val context: Context) {
         for (child in children) {
             val name = child.name ?: continue
             if (child.isDirectory) {
-                if (name.startsWith(".")) continue
+                if (name.startsWith(".") || skipDirNames.contains(name.lowercase(Locale.ROOT))) continue
                 walkDocumentFile(child, name, depth + 1, maxDepth, out)
-            } else if (child.isFile) {
-                val ext = name.substringAfterLast('.', "").lowercase()
+            } else {
+                val ext = extensionOf(name)
                 val mediaType = when {
                     videoExtensions.contains(ext) -> "video"
                     audioExtensions.contains(ext) -> "audio"
                     else -> continue
                 }
+                if (!child.isFile) continue
+                val size = child.length()
+                if (size <= 0L) continue
                 val uriStr = child.uri.toString()
                 val modMs = child.lastModified()
                 out.add(
                     mapOf(
-                        "externalId" to "saf_${uriStr.hashCode().toUInt()}_${child.length()}",
+                        "externalId" to "saf_${uriStr.hashCode().toUInt()}_$size",
                         "uri" to uriStr,
                         "contentUri" to uriStr,
                         "mediaType" to mediaType,
                         "fileName" to name,
-                        "title" to name.substringBeforeLast('.'),
+                        "title" to titleOf(name),
                         "format" to ext,
                         "mimeType" to (child.type ?: "$mediaType/$ext"),
-                        "folderPath" to (dir.uri.toString()),
+                        "folderPath" to dir.uri.toString(),
                         "folderName" to folderLabel,
-                        "fileSize" to child.length(),
+                        "fileSize" to size,
                         "durationMs" to 0L,
                         "width" to 0,
                         "height" to 0,
@@ -253,36 +424,23 @@ class MediaStoreScanner(private val context: Context) {
         }
     }
 
-    private fun safeQuery(
+    private fun safeCollect(
         label: String,
-        inaccessible: MutableList<Map<String, String>>,
-        block: () -> Unit,
-    ) {
-        try {
-            block()
-        } catch (e: SecurityException) {
-            inaccessible.add(
-                mapOf(
-                    "location" to label,
-                    "reason" to "Permission required to read $label.",
-                )
+        block: () -> List<Map<String, Any?>>,
+    ): Pair<List<Map<String, Any?>>, Map<String, String>?> {
+        return try {
+            block() to null
+        } catch (_: SecurityException) {
+            emptyList<Map<String, Any?>>() to mapOf(
+                "location" to label,
+                "reason" to "Permission required to read $label.",
             )
         } catch (e: Throwable) {
-            inaccessible.add(
-                mapOf(
-                    "location" to label,
-                    "reason" to (e.message ?: "Unable to query $label"),
-                )
+            emptyList<Map<String, Any?>>() to mapOf(
+                "location" to label,
+                "reason" to (e.message ?: "Unable to query $label"),
             )
         }
-    }
-
-    private fun dedupeKey(item: Map<String, Any?>): String {
-        val uri = (item["uri"] as? String ?: "").trim()
-        if (uri.startsWith("/")) return uri.lowercase()
-        val contentUri = (item["contentUri"] as? String ?: "").trim()
-        if (contentUri.isNotEmpty()) return contentUri.lowercase()
-        return "${item["fileName"]}:${item["fileSize"]}".lowercase()
     }
 
     private fun storageRoots(): List<File> {
@@ -294,7 +452,7 @@ class MediaStoreScanner(private val context: Context) {
             }
         } catch (_: Throwable) {}
 
-        // Also detect removable SD cards / secondary volumes via externalFilesDirs ancestor.
+        // Detect removable SD cards / secondary volumes via externalFilesDirs ancestor.
         try {
             for (extDir in context.getExternalFilesDirs(null)) {
                 if (extDir == null) continue
@@ -331,16 +489,17 @@ class MediaStoreScanner(private val context: Context) {
         allowHidden: Boolean,
         depth: Int,
         maxDepth: Int,
-        out: MutableMap<String, Map<String, Any?>>,
+        out: MutableList<Map<String, Any?>>,
     ) {
         if (depth > maxDepth) return
         val name = dir.name
+        val lowerName = name.lowercase(Locale.ROOT)
         val path = dir.absolutePath
 
-        // Skip protected Android/data and Android/obb sandboxes (never Android/media!).
+        // Skip protected Android/data & Android/obb sandboxes (never Android/media!).
         if (path.endsWith("/Android/data") || path.endsWith("/Android/obb")) return
+        if (depth > 0 && skipDirNames.contains(lowerName)) return
         if (!allowHidden && depth > 0 && name.startsWith(".")) return
-        if (depth > 0 && name.equals("cache", ignoreCase = true) && path.contains("/Android/")) return
 
         val entries = try {
             dir.listFiles()
@@ -348,80 +507,79 @@ class MediaStoreScanner(private val context: Context) {
             return
         } ?: return
 
+        val dirFolderName = friendlyFolderName(path, name.ifEmpty { "Storage" })
+
         for (entry in entries) {
-            if (entry.isDirectory) {
-                walkDirectory(entry, includeVideo, includeAudio, allowHidden, depth + 1, maxDepth, out)
-            } else if (entry.isFile && entry.length() > 0L) {
-                val ext = entry.extension.lowercase()
-                val mediaType = when {
+            val entryName = entry.name
+            if (entryName.startsWith(".trashed-")) continue
+            val ext = extensionOf(entryName)
+            val mediaType = if (ext.isNotEmpty()) {
+                when {
                     includeVideo && videoExtensions.contains(ext) -> "video"
                     includeAudio && audioExtensions.contains(ext) -> "audio"
-                    else -> continue
+                    else -> null
                 }
-                val key = entry.absolutePath.lowercase()
-                if (out.containsKey(key)) continue
+            } else null
 
-                val parent = entry.parentFile
-                val folderPath = parent?.absolutePath ?: "Storage"
-                val folderName = friendlyFolderName(folderPath, parent?.name ?: "Storage")
-                var width = 0
-                var height = 0
-                var durationMs = 0L
-
-                // Lightweight metadata read only for newly discovered unindexed files (capped at reasonable time).
-                if (out.size < 400) {
-                    val meta = quickMetadata(entry.absolutePath, mediaType)
-                    durationMs = meta.first
-                    width = meta.second
-                    height = meta.third
-                }
-
+            // Check matching media extension BEFORE calling isDirectory()/length() so non-media
+            // files (e.g. thousands of JPEGs/PNGs) avoid extra stat() syscalls.
+            if (mediaType != null && entry.isFile) {
+                val size = entry.length()
+                if (size <= 0L) continue
                 val modMs = entry.lastModified()
-                out[key] = mapOf(
-                    "externalId" to "file_${entry.absolutePath.hashCode().toUInt()}_${entry.length()}",
-                    "uri" to entry.absolutePath,
-                    "contentUri" to null,
-                    "mediaType" to mediaType,
-                    "fileName" to entry.name,
-                    "title" to entry.nameWithoutExtension,
-                    "format" to ext,
-                    "mimeType" to "$mediaType/$ext",
-                    "folderPath" to folderPath,
-                    "folderName" to folderName,
-                    "fileSize" to entry.length(),
-                    "durationMs" to durationMs,
-                    "width" to width,
-                    "height" to height,
-                    "dateModifiedMs" to modMs,
-                    "dateAddedMs" to modMs,
+                val absPath = entry.absolutePath
+                out.add(
+                    mapOf(
+                        "externalId" to "file_${absPath.hashCode().toUInt()}_$size",
+                        "uri" to absPath,
+                        "contentUri" to null,
+                        "mediaType" to mediaType,
+                        "fileName" to entryName,
+                        "title" to titleOf(entryName),
+                        "format" to ext,
+                        "mimeType" to "$mediaType/$ext",
+                        "folderPath" to path,
+                        "folderName" to dirFolderName,
+                        "fileSize" to size,
+                        "durationMs" to 0L,
+                        "width" to 0,
+                        "height" to 0,
+                        "dateModifiedMs" to modMs,
+                        "dateAddedMs" to modMs,
+                    )
                 )
+            } else if (ext.isEmpty() || mediaType == null) {
+                if (entry.isDirectory) {
+                    walkDirectory(entry, includeVideo, includeAudio, allowHidden, depth + 1, maxDepth, out)
+                }
             }
         }
     }
 
-    private fun quickMetadata(path: String, mediaType: String): Triple<Long, Int, Int> {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(path)
-            val dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            val w = if (mediaType == "video") {
-                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-            } else 0
-            val h = if (mediaType == "video") {
-                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-            } else 0
-            Triple(dur, w, h)
-        } catch (_: Throwable) {
-            Triple(0L, 0, 0)
-        } finally {
-            try {
-                retriever.release()
-            } catch (_: Throwable) {}
-        }
+    private fun extensionOf(name: String): String {
+        val dot = name.lastIndexOf('.')
+        if (dot <= 0 || dot >= name.length - 1) return ""
+        return name.substring(dot + 1).lowercase(Locale.ROOT)
+    }
+
+    private fun titleOf(name: String): String {
+        val dot = name.lastIndexOf('.')
+        return if (dot > 0) name.substring(0, dot) else name
+    }
+
+    private fun parentPathOf(path: String): String {
+        val slash = path.lastIndexOf('/')
+        return if (slash > 0) path.substring(0, slash) else path
+    }
+
+    private fun baseNameOf(path: String): String {
+        val trimmed = path.trimEnd('/')
+        val slash = trimmed.lastIndexOf('/')
+        return if (slash >= 0 && slash < trimmed.length - 1) trimmed.substring(slash + 1) else trimmed
     }
 
     private fun friendlyFolderName(folderPath: String, fallback: String): String {
-        val lower = folderPath.lowercase()
+        val lower = folderPath.lowercase(Locale.ROOT)
         return when {
             lower.contains("whatsapp video") -> "WhatsApp Video"
             lower.contains("whatsapp audio") || lower.contains("whatsapp voice") -> "WhatsApp Audio"
@@ -435,7 +593,7 @@ class MediaStoreScanner(private val context: Context) {
     }
 
     private fun queryVideos(): List<Map<String, Any?>> {
-        val result = mutableListOf<Map<String, Any?>>()
+        val result = ArrayList<Map<String, Any?>>(128)
         val collection: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         } else {
@@ -477,28 +635,30 @@ class MediaStoreScanner(private val context: Context) {
             while (cursor.moveToNext()) {
                 if (idCol < 0) continue
                 val id = cursor.getLong(idCol)
-                val contentUri = ContentUris.withAppendedId(collection, id).toString()
                 val filePath = if (dataCol >= 0) cursor.getString(dataCol) else null
+                if (filePath != null && (filePath.contains("/.trashed-") || filePath.contains("/.thumbnails/"))) continue
+                val contentUri = ContentUris.withAppendedId(collection, id).toString()
                 val name = (if (nameCol >= 0) cursor.getString(nameCol) else null)
-                    ?: filePath?.substringAfterLast('/')
+                    ?: filePath?.let { baseNameOf(it) }
                     ?: "video_$id.mp4"
+                if (name.startsWith(".trashed-")) continue
                 val relPath = if (relCol >= 0) cursor.getString(relCol) else null
-                val folderPath = filePath?.let { File(it).parent }
+                val folderPath = filePath?.takeIf { it.isNotEmpty() }?.let { parentPathOf(it) }
                     ?: relPath?.trimEnd('/')
                     ?: "Videos"
-                val folderName = friendlyFolderName(folderPath, File(folderPath).name.ifEmpty { "Videos" })
-                val ext = name.substringAfterLast('.', "").lowercase()
+                val folderName = friendlyFolderName(folderPath, baseNameOf(folderPath).ifEmpty { "Videos" })
+                val ext = extensionOf(name)
                 val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
-                val readablePath = filePath?.takeIf { it.isNotEmpty() && File(it).exists() }
+                val cleanPath = filePath?.takeIf { it.isNotEmpty() }
 
                 result.add(
                     mapOf(
                         "externalId" to "vid_$id",
-                        "uri" to (readablePath ?: contentUri),
+                        "uri" to (cleanPath ?: contentUri),
                         "contentUri" to contentUri,
                         "mediaType" to "video",
                         "fileName" to name,
-                        "title" to name.substringBeforeLast('.'),
+                        "title" to titleOf(name),
                         "format" to ext,
                         "mimeType" to ((if (mimeCol >= 0) cursor.getString(mimeCol) else null) ?: "video/*"),
                         "folderPath" to folderPath,
@@ -517,7 +677,7 @@ class MediaStoreScanner(private val context: Context) {
     }
 
     private fun queryAudio(): List<Map<String, Any?>> {
-        val result = mutableListOf<Map<String, Any?>>()
+        val result = ArrayList<Map<String, Any?>>(128)
         val collection: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         } else {
@@ -561,18 +721,20 @@ class MediaStoreScanner(private val context: Context) {
             while (cursor.moveToNext()) {
                 if (idCol < 0) continue
                 val id = cursor.getLong(idCol)
-                val contentUri = ContentUris.withAppendedId(collection, id).toString()
                 val filePath = if (dataCol >= 0) cursor.getString(dataCol) else null
+                if (filePath != null && (filePath.contains("/.trashed-") || filePath.contains("/.thumbnails/"))) continue
+                val contentUri = ContentUris.withAppendedId(collection, id).toString()
                 val name = (if (nameCol >= 0) cursor.getString(nameCol) else null)
-                    ?: filePath?.substringAfterLast('/')
+                    ?: filePath?.let { baseNameOf(it) }
                     ?: "audio_$id.mp3"
+                if (name.startsWith(".trashed-")) continue
                 val relPath = if (relCol >= 0) cursor.getString(relCol) else null
-                val folderPath = filePath?.let { File(it).parent }
+                val folderPath = filePath?.takeIf { it.isNotEmpty() }?.let { parentPathOf(it) }
                     ?: relPath?.trimEnd('/')
                     ?: "Music"
-                val folderName = friendlyFolderName(folderPath, File(folderPath).name.ifEmpty { "Music" })
-                val ext = name.substringAfterLast('.', "").lowercase()
-                val readablePath = filePath?.takeIf { it.isNotEmpty() && File(it).exists() }
+                val folderName = friendlyFolderName(folderPath, baseNameOf(folderPath).ifEmpty { "Music" })
+                val ext = extensionOf(name)
+                val cleanPath = filePath?.takeIf { it.isNotEmpty() }
                 val rawArtist = if (artistCol >= 0) cursor.getString(artistCol) else null
                 val artist = if (rawArtist.isNullOrBlank() || rawArtist == "<unknown>") "Unknown Artist" else rawArtist
                 val rawAlbum = if (albumCol >= 0) cursor.getString(albumCol) else null
@@ -581,11 +743,11 @@ class MediaStoreScanner(private val context: Context) {
                 result.add(
                     mapOf(
                         "externalId" to "aud_$id",
-                        "uri" to (readablePath ?: contentUri),
+                        "uri" to (cleanPath ?: contentUri),
                         "contentUri" to contentUri,
                         "mediaType" to "audio",
                         "fileName" to name,
-                        "title" to ((if (titleCol >= 0) cursor.getString(titleCol) else null) ?: name.substringBeforeLast('.')),
+                        "title" to ((if (titleCol >= 0) cursor.getString(titleCol) else null) ?: titleOf(name)),
                         "artist" to artist,
                         "album" to album,
                         "format" to ext,
@@ -605,8 +767,12 @@ class MediaStoreScanner(private val context: Context) {
         return result
     }
 
+    /**
+     * Filters MediaStore.Files directly in SQLite so we only cross Binder IPC for actual
+     * video/audio rows (instead of pulling 50,000+ images, PDFs, and caches).
+     */
     private fun queryFilesFallback(includeVideo: Boolean, includeAudio: Boolean): List<Map<String, Any?>> {
-        val result = mutableListOf<Map<String, Any?>>()
+        val result = ArrayList<Map<String, Any?>>(64)
         val collection: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
         } else {
@@ -621,57 +787,100 @@ class MediaStoreScanner(private val context: Context) {
             MediaStore.Files.FileColumns.DATE_MODIFIED,
             MediaStore.Files.FileColumns.DATE_ADDED,
         )
-        context.contentResolver.query(
-            collection,
-            projection,
-            "${MediaStore.Files.FileColumns.SIZE} > 0",
-            null,
-            "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC",
-        )?.use { cursor ->
-            val idCol = cursor.getColumnIndex(MediaStore.Files.FileColumns._ID)
-            val nameCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
-            val dataCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
-            val sizeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
-            val mimeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
-            val modCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
-            val addCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_ADDED)
 
-            while (cursor.moveToNext()) {
+        val clauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        if (includeVideo) {
+            clauses.add("${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO}")
+            clauses.add("${MediaStore.Files.FileColumns.MIME_TYPE} LIKE ?")
+            args.add("video/%")
+            for (ext in videoExtensions) {
+                clauses.add("${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ?")
+                args.add("%.$ext")
+            }
+        }
+        if (includeAudio) {
+            clauses.add("${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO}")
+            clauses.add("${MediaStore.Files.FileColumns.MIME_TYPE} LIKE ?")
+            args.add("audio/%")
+            for (ext in audioExtensions) {
+                clauses.add("${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ?")
+                args.add("%.$ext")
+            }
+        }
+        if (clauses.isEmpty()) return emptyList()
+
+        val selection = "${MediaStore.Files.FileColumns.SIZE} > 0 AND (${clauses.joinToString(" OR ")})"
+        val cursor = try {
+            context.contentResolver.query(
+                collection,
+                projection,
+                selection,
+                args.toTypedArray(),
+                "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC",
+            )
+        } catch (_: Throwable) {
+            // Fallback for older OEM ROMs that reject complex DISPLAY_NAME LIKE selections.
+            val simpleTypes = buildList {
+                if (includeVideo) add(MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString())
+                if (includeAudio) add(MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO.toString())
+            }
+            context.contentResolver.query(
+                collection,
+                projection,
+                "${MediaStore.Files.FileColumns.SIZE} > 0 AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (${simpleTypes.joinToString(",")})",
+                null,
+                "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC",
+            )
+        }
+
+        cursor?.use { c ->
+            val idCol = c.getColumnIndex(MediaStore.Files.FileColumns._ID)
+            val nameCol = c.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
+            val dataCol = c.getColumnIndex(MediaStore.Files.FileColumns.DATA)
+            val sizeCol = c.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
+            val mimeCol = c.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
+            val modCol = c.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
+            val addCol = c.getColumnIndex(MediaStore.Files.FileColumns.DATE_ADDED)
+
+            while (c.moveToNext()) {
                 if (idCol < 0) continue
-                val id = cursor.getLong(idCol)
-                val filePath = if (dataCol >= 0) cursor.getString(dataCol) else null
-                val name = (if (nameCol >= 0) cursor.getString(nameCol) else null)
-                    ?: filePath?.substringAfterLast('/')
+                val id = c.getLong(idCol)
+                val filePath = if (dataCol >= 0) c.getString(dataCol) else null
+                if (filePath != null && (filePath.contains("/.trashed-") || filePath.contains("/.thumbnails/"))) continue
+                val name = (if (nameCol >= 0) c.getString(nameCol) else null)
+                    ?: filePath?.let { baseNameOf(it) }
                     ?: continue
-                val ext = name.substringAfterLast('.', "").lowercase()
+                if (name.startsWith(".trashed-")) continue
+                val ext = extensionOf(name)
                 val mediaType = when {
                     includeVideo && videoExtensions.contains(ext) -> "video"
                     includeAudio && audioExtensions.contains(ext) -> "audio"
                     else -> continue
                 }
                 val contentUri = ContentUris.withAppendedId(collection, id).toString()
-                val folderPath = filePath?.let { File(it).parent } ?: "Storage"
-                val folderName = friendlyFolderName(folderPath, File(folderPath).name.ifEmpty { "Storage" })
-                val readablePath = filePath?.takeIf { it.isNotEmpty() && File(it).exists() }
+                val folderPath = filePath?.takeIf { it.isNotEmpty() }?.let { parentPathOf(it) } ?: "Storage"
+                val folderName = friendlyFolderName(folderPath, baseNameOf(folderPath).ifEmpty { "Storage" })
+                val cleanPath = filePath?.takeIf { it.isNotEmpty() }
 
                 result.add(
                     mapOf(
                         "externalId" to "mf_$id",
-                        "uri" to (readablePath ?: contentUri),
+                        "uri" to (cleanPath ?: contentUri),
                         "contentUri" to contentUri,
                         "mediaType" to mediaType,
                         "fileName" to name,
-                        "title" to name.substringBeforeLast('.'),
+                        "title" to titleOf(name),
                         "format" to ext,
-                        "mimeType" to ((if (mimeCol >= 0) cursor.getString(mimeCol) else null) ?: "$mediaType/$ext"),
+                        "mimeType" to ((if (mimeCol >= 0) c.getString(mimeCol) else null) ?: "$mediaType/$ext"),
                         "folderPath" to folderPath,
                         "folderName" to folderName,
-                        "fileSize" to (if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L),
+                        "fileSize" to (if (sizeCol >= 0) c.getLong(sizeCol) else 0L),
                         "durationMs" to 0L,
                         "width" to 0,
                         "height" to 0,
-                        "dateModifiedMs" to (if (modCol >= 0) cursor.getLong(modCol) * 1000L else 0L),
-                        "dateAddedMs" to (if (addCol >= 0) cursor.getLong(addCol) * 1000L else 0L),
+                        "dateModifiedMs" to (if (modCol >= 0) c.getLong(modCol) * 1000L else 0L),
+                        "dateAddedMs" to (if (addCol >= 0) c.getLong(addCol) * 1000L else 0L),
                     )
                 )
             }

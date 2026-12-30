@@ -224,6 +224,15 @@ class AppDatabase extends _$AppDatabase {
         },
         beforeOpen: (details) async {
           await customStatement('PRAGMA foreign_keys = ON');
+          try {
+            await customStatement('PRAGMA journal_mode = WAL');
+            await customStatement('PRAGMA synchronous = NORMAL');
+          } catch (_) {}
+          try {
+            await customStatement(
+              'CREATE INDEX IF NOT EXISTS idx_media_files_uri ON media_files (uri)',
+            );
+          } catch (_) {}
         },
       );
 

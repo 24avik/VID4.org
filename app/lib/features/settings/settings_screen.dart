@@ -531,9 +531,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
                   const Divider(height: 1, indent: 66),
                 ],
                 SwitchListTile(
-                  secondary: _badge(Icons.verified_outlined, AppTheme.successGreen),
-                  title: const Text('Direct Audio Mode (Recommended)'),
-                  subtitle: const Text('Bypasses audio filters for maximum compatibility'),
+                  secondary: _badge(Icons.do_not_disturb_on_outlined, AppTheme.successGreen),
+                  title: const Text('Bypass Audio Effects'),
+                  subtitle: const Text('Play completely unprocessed audio when enabled'),
                   value: dsp.safeDirectAudio,
                   onChanged: (v) async {
                     final next = dsp.copyWith(safeDirectAudio: v, enabled: v ? dsp.enabled : true);
@@ -546,7 +546,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
                 ListTile(
                   leading: _badge(Icons.equalizer_rounded, AppTheme.electricVioletBright),
                   title: const Text('Equalizer & Sound'),
-                  subtitle: Text(dsp.safeDirectAudio ? 'Direct mode active (tap to enable EQ)' : 'Preset: ${dsp.activePreset}'),
+                  subtitle: Text(
+                    dsp.safeDirectAudio
+                        ? 'Effects bypassed (tap to customize)'
+                        : (dsp.enabled ? 'Mode: ${dsp.activePreset}' : 'Balanced · original sound'),
+                  ),
                   trailing: const Icon(Icons.chevron_right_rounded),
                   onTap: () => context.push('/equalizer'),
                 ),
@@ -671,7 +675,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'v1.0.27 · Offline video & audio player',
+                          'v1.0.28 · Offline video & audio player',
                           style: TextStyle(
                             fontSize: 12,
                             color: Theme.of(context).colorScheme.onSurfaceVariant,

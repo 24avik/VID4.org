@@ -146,4 +146,76 @@ void main() {
     expect((await freshRepo.loadAudioSettings()).activePreset, 'Studio Punch');
     await freshDb.close();
   });
+
+  test('batched upsertScannedItems deduplicates in-batch items and preserves existing duration/width', () async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final batch = List<NativeScanItem>.generate(
+      25,
+      (i) => NativeScanItem(
+        externalId: 'vid_b_$i',
+        uri: '/storage/Movies/clip_$i.mp4',
+        mediaType: 'video',
+        fileName: 'clip_$i.mp4',
+        title: 'Clip $i',
+        format: 'mp4',
+        mimeType: 'video/mp4',
+        folderPath: '/storage/Movies',
+        folderName: 'Movies',
+        fileSize: 100000 + i,
+        durationMs: 60000 + i * 1000,
+        width: 1920,
+        height: 1080,
+        dateModifiedMs: now,
+        dateAddedMs: now,
+      ),
+    );
+    // Add duplicate externalId and duplicate URI inside the same scan batch.
+    batch.add(batch.first);
+    batch.add(NativeScanItem(
+      externalId: 'vid_dup_uri',
+      uri: '/storage/Movies/clip_1.mp4',
+      mediaType: 'video',
+      fileName: 'clip_1.mp4',
+      title: 'Clip 1',
+      format: 'mp4',
+      mimeType: 'video/mp4',
+      folderPath: '/storage/Movies',
+      folderName: 'Movies',
+      fileSize: 100001,
+      durationMs: 0,
+      width: 0,
+      height: 0,
+      dateModifiedMs: now,
+      dateAddedMs: now,
+    ));
+
+    await repo.upsertScannedItems(batch);
+    var videos = await repo.getMedia(mediaType: 'video');
+    expect(videos.length, 25);
+
+    // Re-upsert with durationMs=0 and width=0 should preserve existing MediaStore metadata.
+    await repo.upsertScannedItems([
+      NativeScanItem(
+        externalId: 'vid_b_0',
+        uri: '/storage/Movies/clip_0.mp4',
+        mediaType: 'video',
+        fileName: 'clip_0.mp4',
+        title: 'Clip 0',
+        format: 'mp4',
+        mimeType: 'video/mp4',
+        folderPath: '/storage/Movies',
+        folderName: 'Movies',
+        fileSize: 100000,
+        durationMs: 0,
+        width: 0,
+        height: 0,
+        dateModifiedMs: now + 5000,
+        dateAddedMs: now,
+      ),
+    ]);
+    videos = await repo.getMedia(mediaType: 'video');
+    final clip0 = videos.firstWhere((v) => v.file.externalId == 'vid_b_0');
+    expect(clip0.file.durationMs, 60000);
+    expect(clip0.file.width, 1920);
+  });
 }

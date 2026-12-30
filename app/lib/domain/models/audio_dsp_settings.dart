@@ -151,8 +151,8 @@ class AudioDspSettings {
     this.stereoBalance = 0.0, // -1.0 (left) .. 1.0 (right)
     this.replayGain = false,
     this.loudnessNormalization = false,
-    this.limiterEnabled = false,
-    this.safeDirectAudio = true,
+    this.limiterEnabled = true,
+    this.safeDirectAudio = false,
     this.crossfadeSeconds = 0.0, // 0 .. 12s
     this.gaplessPlayback = true,
   });
@@ -200,73 +200,118 @@ class AudioDspSettings {
         virtualSurround > 0.05 ||
         stereoBalance.abs() > 0.02 ||
         loudnessNormalization ||
-        limiterEnabled;
+        replayGain;
   }
 
   /// Effective preamp gain after automatic anti-clipping headroom protection.
-  /// When the soft limiter is active we preserve more perceived loudness while
-  /// preventing distortion on heavy bass or vocal boosts.
+  /// Applied natively via libmpv `volume` so preamp and peak protection work on
+  /// every device without relying on stripped lavfi `volume` or `alimiter` filters.
   double get effectivePreampDb {
     final maxBandBoost = activeBands.fold<double>(0.0, (m, v) => v > m ? v : m);
     final bassExtra = bassBoost * 3.0;
-    if (!limiterEnabled && maxBandBoost <= 0.1 && bassBoost <= 0.05) {
+    final surroundExtra = virtualSurround * 1.4;
+    if (!limiterEnabled && maxBandBoost <= 0.1 && bassBoost <= 0.05 && virtualSurround <= 0.05) {
       return preampDb.clamp(-12.0, 12.0);
     }
-    final peakRisk = math.max(maxBandBoost, bassExtra * 1.4);
-    final factor = limiterEnabled ? 0.40 : 0.60;
+    final peakRisk = math.max(maxBandBoost, math.max(bassExtra * 1.4, surroundExtra));
+    final factor = limiterEnabled ? 0.45 : 0.60;
     final headroomCompensation = peakRisk > 0 ? -(peakRisk * factor) : 0.0;
     return (preampDb + headroomCompensation).clamp(-12.0, 6.0);
   }
 
-  /// Generates a libmpv `af` lavfi filter chain for cross-platform Android & iOS DSP.
-  /// Returns empty string on flat/default/safe mode so native playback never fails silently.
-  /// When [forceLimiter] is true (e.g. volume boost above 100%), a gentle soft limiter is
-  /// engaged even if DSP presets are off to protect speakers from clipping.
-  String toMpvAudioFilterChain({bool forceIgnoreSafeMode = false, bool forceLimiter = false}) {
+  /// Converts [userVolume0to200] plus DSP preamp/headroom protection into the
+  /// actual native libmpv `volume` setting (0..200), keeping slider UI untouched.
+  double effectivePlaybackVolume(double userVolume0to200) {
+    final base = userVolume0to200.clamp(0.0, 200.0);
+    if (!enabled || safeDirectAudio) return base;
+    final gainDb = effectivePreampDb;
+    if (gainDb.abs() < 0.05) return base;
+    final linear = math.pow(10.0, gainDb / 20.0).toDouble();
+    final scaled = base * linear;
+    // Softly prevent extreme clipping when >100% volume boost is stacked with heavy EQ boosts.
+    final ceiling = (limiterEnabled && base > 100.5) ? 185.0 : 200.0;
+    return scaled.clamp(0.0, ceiling);
+  }
+
+  /// Generates a universal libmpv `af` chain using ONLY `equalizer` biquad nodes.
+  ///
+  /// The prebuilt `media_kit_libs_android_video` libmpv binaries are compiled with
+  /// `--disable-filters --enable-filter=overlay --enable-filter=equalizer`, so
+  /// emitting `volume`, `bass`, `extrastereo`, `dynaudnorm`, `alimiter`, or `pan`
+  /// inside `lavfi=[...]` fails on every Android device. Restricting the graph to
+  /// Nyquist-safe `equalizer` filters guarantees consistent DSP across all devices
+  /// (arm64-v8a, armeabi-v7a, API 24–36, mono voice notes, stereo music, 5.1 video).
+  String toMpvAudioFilterChain({
+    bool forceIgnoreSafeMode = false,
+    bool forceLimiter = false, // kept for signature compatibility; handled natively via volume headroom
+    int? sampleRateHz,
+    int? channelCount,
+    bool minimalFallback = false,
+  }) {
     final useDsp = enabled && (!safeDirectAudio || forceIgnoreSafeMode);
-    if (!useDsp && !forceLimiter) return '';
+    if (!useDsp) return '';
+
+    final safeSr = (sampleRateHz != null && sampleRateHz > 0) ? sampleRateHz : 48000;
+    final maxFreq = safeSr * 0.45;
     final filters = <String>[];
 
-    if (useDsp) {
-      final gain = effectivePreampDb;
-      if (gain.abs() > 0.05 && (activeBands.any((g) => g.abs() >= 0.2) || bassBoost > 0.05 || preampDb.abs() > 0.05)) {
-        filters.add('volume=${gain.toStringAsFixed(1)}dB');
-      }
+    void addEq(int freq, double q, double gainDb, {String? channel}) {
+      if (freq <= 0 || freq >= maxFreq) return;
+      final g = gainDb.clamp(-18.0, 12.0);
+      if (g.abs() < 0.2) return;
+      final chPart = channel != null ? ':c=$channel' : '';
+      filters.add(
+        'equalizer=f=$freq:t=q:w=${q.toStringAsFixed(2)}:g=${g.toStringAsFixed(1)}$chPart',
+      );
+    }
 
+    if (minimalFallback) {
+      // Compact 5-band core fallback for unusual ROMs or very tight audio buffers.
+      const coreFreqs = [60, 230, 910, 3600, 14000];
+      final b = bands10;
+      double avg(int i0, int i1) {
+        final v0 = i0 < b.length ? b[i0] : 0.0;
+        final v1 = i1 < b.length ? b[i1] : 0.0;
+        return (v0 + v1) * 0.5;
+      }
+      final coreGains = [
+        avg(0, 1) + bassBoost * 4.5,
+        avg(2, 3) + bassBoost * 2.0 - virtualSurround * 1.0,
+        avg(4, 5),
+        avg(6, 7) + virtualSurround * 2.0,
+        avg(8, 9) + virtualSurround * 2.5,
+      ];
+      for (var i = 0; i < coreFreqs.length; i++) {
+        addEq(coreFreqs[i], 1.0, coreGains[i]);
+      }
+    } else {
       final freqs = activeFrequencies;
       final gains = activeBands;
-      final qWidth = use20Bands ? '1.8' : '1.1';
+      final qWidth = use20Bands ? 1.8 : 1.1;
       for (var i = 0; i < freqs.length && i < gains.length; i++) {
-        final g = gains[i].clamp(-12.0, 12.0);
-        if (g.abs() >= 0.2) {
-          filters.add('equalizer=f=${freqs[i]}:t=q:w=$qWidth:g=${g.toStringAsFixed(1)}');
-        }
+        addEq(freqs[i], qWidth, gains[i].clamp(-12.0, 12.0));
       }
 
       if (bassBoost > 0.05) {
-        final bassDb = (bassBoost * 7.5).clamp(0.0, 7.5);
-        filters.add('bass=g=${bassDb.toStringAsFixed(1)}:f=100:w=0.8');
+        // Wide-Q low-end biquad boost synthesized purely with `equalizer`.
+        addEq(55, 0.70, (bassBoost * 6.5).clamp(0.0, 6.5));
+        addEq(110, 0.80, (bassBoost * 4.5).clamp(0.0, 4.5));
       }
 
       if (virtualSurround > 0.05) {
-        final width = (1.0 + virtualSurround * 0.85).clamp(1.0, 1.85);
-        filters.add('extrastereo=m=${width.toStringAsFixed(2)}');
+        // Psychoacoustic open-stage voicing (cuts boxy low-mids, lifts presence & air).
+        addEq(280, 1.20, -(virtualSurround * 2.2));
+        addEq(3500, 1.00, virtualSurround * 2.6);
+        addEq(10000, 0.90, virtualSurround * 3.8);
       }
 
-      if (loudnessNormalization) {
-        filters.add('dynaudnorm=f=150:g=15:m=4');
+      // Channel-scoped broadband attenuation shifts stereo image left/right on >=2ch tracks.
+      final isStereoOrMore = channelCount == null || channelCount >= 2;
+      if (isStereoOrMore && stereoBalance.abs() > 0.02) {
+        final attDb = -(stereoBalance.abs() * 18.0).clamp(0.0, 18.0);
+        final targetCh = stereoBalance > 0 ? 'FL' : 'FR';
+        addEq(700, 0.20, attDb, channel: targetCh);
       }
-    }
-
-    if ((useDsp && limiterEnabled) || forceLimiter) {
-      // Soft brickwall limiter at -0.5 dBFS prevents clipping/distortion.
-      filters.add('alimiter=limit=0.94:attack=5:release=50');
-    }
-
-    if (useDsp && stereoBalance.abs() > 0.02) {
-      final left = stereoBalance > 0 ? (1.0 - stereoBalance).clamp(0.0, 1.0) : 1.0;
-      final right = stereoBalance < 0 ? (1.0 + stereoBalance).clamp(0.0, 1.0) : 1.0;
-      filters.add('pan=stereo|c0=${left.toStringAsFixed(2)}*c0|c1=${right.toStringAsFixed(2)}*c1');
     }
 
     if (filters.isEmpty) return '';
@@ -278,7 +323,7 @@ class AudioDspSettings {
     final isBalanced = profile.name == 'Balanced';
     return copyWith(
       enabled: !isBalanced,
-      safeDirectAudio: isBalanced,
+      safeDirectAudio: false,
       activePreset: profile.name,
       bands10: List<double>.from(profile.bands10),
       bands20: EqPreset.interpolate10To20(profile.bands10),
@@ -305,7 +350,7 @@ class AudioDspSettings {
     final allFlat = nextBass.abs() < 0.15 && nextClarity.abs() < 0.15 && nextSurround < 0.02;
     return copyWith(
       enabled: !allFlat,
-      safeDirectAudio: allFlat,
+      safeDirectAudio: false,
       activePreset: allFlat ? 'Balanced' : 'Custom',
       bands10: bands,
       bands20: EqPreset.interpolate10To20(bands),
@@ -390,7 +435,7 @@ class AudioDspSettings {
     return AudioDspSettings(
       enabled: json['enabled'] as bool? ?? true,
       use20Bands: json['use20Bands'] as bool? ?? false,
-      activePreset: json['activePreset'] as String? ?? 'Flat',
+      activePreset: json['activePreset'] as String? ?? 'Balanced',
       bands10: raw10.length == 10 ? raw10 : List<double>.filled(10, 0.0),
       bands20: raw20.length == 20 ? raw20 : EqPreset.interpolate10To20(raw10),
       preampDb: (json['preampDb'] as num?)?.toDouble() ?? 0.0,
@@ -399,8 +444,8 @@ class AudioDspSettings {
       stereoBalance: (json['stereoBalance'] as num?)?.toDouble() ?? 0.0,
       replayGain: json['replayGain'] as bool? ?? false,
       loudnessNormalization: json['loudnessNormalization'] as bool? ?? false,
-      limiterEnabled: json['limiterEnabled'] as bool? ?? false,
-      safeDirectAudio: json['safeDirectAudio'] as bool? ?? true,
+      limiterEnabled: json['limiterEnabled'] as bool? ?? true,
+      safeDirectAudio: json['safeDirectAudio'] as bool? ?? false,
       crossfadeSeconds: (json['crossfadeSeconds'] as num?)?.toDouble() ?? 0.0,
       gaplessPlayback: json['gaplessPlayback'] as bool? ?? true,
     );

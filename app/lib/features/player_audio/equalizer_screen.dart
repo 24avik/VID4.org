@@ -441,7 +441,7 @@ class _EqualizerScreenState extends ConsumerState<EqualizerScreen> {
                   ),
                   _StudioSliderRow(
                     label: 'Surround',
-                    hint: 'Wider headphone stage',
+                    hint: 'Open, airy soundstage',
                     valueText: surroundVal < 0.02 ? 'Off' : '${(surroundVal * 100).round()}%',
                     value: surroundVal,
                     min: 0,
@@ -854,8 +854,8 @@ class _EqualizerScreenState extends ConsumerState<EqualizerScreen> {
           child: Column(
             children: [
               SwitchListTile(
-                title: const Text('Direct Audio Output'),
-                subtitle: const Text('Bypass all effects for safest compatibility'),
+                title: const Text('Bypass Audio Effects'),
+                subtitle: const Text('Play completely unprocessed audio when enabled'),
                 value: dsp.safeDirectAudio,
                 onChanged: (v) {
                   HapticFeedback.selectionClick();
@@ -865,15 +865,15 @@ class _EqualizerScreenState extends ConsumerState<EqualizerScreen> {
               ),
               const Divider(height: 1, indent: 16, endIndent: 16),
               SwitchListTile(
-                title: const Text('Anti-Clipping Limiter'),
-                subtitle: const Text('Prevents distortion on boosted peaks'),
+                title: const Text('Anti-Clipping Protection'),
+                subtitle: const Text('Auto-headroom scaling prevents distorted peaks'),
                 value: dsp.limiterEnabled,
                 onChanged: (v) => _apply(ref.read(audioDspProvider).copyWith(limiterEnabled: v)),
               ),
               const Divider(height: 1, indent: 16, endIndent: 16),
               SwitchListTile(
                 title: const Text('Loudness Normalization'),
-                subtitle: const Text('Evens out quiet and loud tracks'),
+                subtitle: const Text('Levels multichannel & ReplayGain-tagged tracks'),
                 value: dsp.loudnessNormalization,
                 onChanged: (v) => _apply(ref.read(audioDspProvider).copyWith(loudnessNormalization: v)),
               ),

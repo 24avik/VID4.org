@@ -466,7 +466,7 @@ class _AudioPlayerScreenState extends ConsumerState<AudioPlayerScreen> {
                       onPressed: () => context.push('/equalizer'),
                       icon: const Icon(Icons.equalizer_rounded, size: 16),
                       label: Text(
-                        dsp.safeDirectAudio ? 'Direct' : dsp.activePreset,
+                        dsp.safeDirectAudio ? 'Bypass' : (dsp.enabled ? dsp.activePreset : 'Balanced'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 12),

@@ -190,7 +190,7 @@ void main() {
     }
 
     // Technical controls stay hidden by default
-    expect(find.text('Direct Audio Output'), findsNothing);
+    expect(find.text('Bypass Audio Effects'), findsNothing);
     expect(find.text('20-Band'), findsNothing);
 
     // One tap activates Extra Bass with automatic anti-clipping protection
@@ -204,11 +204,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Original audio · pick a mode below to enhance'), findsOneWidget);
 
-    // Expanding Advanced Controls reveals pro EQ, Direct Audio, and limiter
+    // Expanding Advanced Controls reveals pro EQ, Bypass Audio Effects, and Anti-Clipping Protection
     await tester.tap(find.text('Advanced Controls'));
     await tester.pumpAndSettle();
-    expect(find.text('Direct Audio Output'), findsOneWidget);
-    expect(find.text('Anti-Clipping Limiter'), findsOneWidget);
+    expect(find.text('Bypass Audio Effects'), findsOneWidget);
+    expect(find.text('Anti-Clipping Protection'), findsOneWidget);
 
     await tester.tap(find.text('20-Band'));
     await tester.pumpAndSettle();

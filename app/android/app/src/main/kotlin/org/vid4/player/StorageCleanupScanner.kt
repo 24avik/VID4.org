@@ -75,6 +75,7 @@ class StorageCleanupScanner(private val context: Context) {
         // 3. Check indexed media for corrupted / missing files AND compute fast hash for duplicates
         val bySize = LinkedHashMap<Long, MutableList<Map<String, Any?>>>()
         var headerChecks = 0
+        val headerDeadlineMs = System.currentTimeMillis() + 2500L
         for (item in indexedMedia) {
             val uriStr = (item["uri"] as? String ?: "").trim()
             val contentUri = item["contentUri"] as? String
@@ -122,7 +123,11 @@ class StorageCleanupScanner(private val context: Context) {
                     )
                     continue
                 }
-                if (mediaType == "video" && durationMs <= 0L && headerChecks < 40) {
+                if (mediaType == "video" &&
+                    durationMs <= 0L &&
+                    headerChecks < 15 &&
+                    System.currentTimeMillis() < headerDeadlineMs
+                ) {
                     headerChecks++
                     if (isHeaderBroken(uriStr, null)) {
                         corrupted.add(

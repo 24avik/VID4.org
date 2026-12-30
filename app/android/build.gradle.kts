@@ -1,8 +1,21 @@
 allprojects {
+    buildscript {
+        repositories {
+            maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+            google()
+            maven { url = uri("https://storage.googleapis.com/download.flutter.io") }
+            mavenCentral()
+        }
+    }
     repositories {
         maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
         google()
-        mavenCentral()
+        maven { url = uri("https://storage.googleapis.com/download.flutter.io") }
+        mavenCentral {
+            content {
+                excludeGroup("io.flutter")
+            }
+        }
     }
 }
 
