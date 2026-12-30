@@ -675,7 +675,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'v1.0.28 · Offline video & audio player',
+                          'v1.0.29 · Offline video & audio player',
                           style: TextStyle(
                             fontSize: 12,
                             color: Theme.of(context).colorScheme.onSurfaceVariant,
