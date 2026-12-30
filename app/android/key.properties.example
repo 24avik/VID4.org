@@ -1,0 +1,6 @@
+# Copy to android/key.properties (never commit android/key.properties or *.jks)
+# Or pass VID4_KEYSTORE_PATH, VID4_KEYSTORE_PASSWORD, VID4_KEY_ALIAS, VID4_KEY_PASSWORD
+storeFile=/absolute/path/to/vid4-release.jks
+storePassword=replace-with-keystore-password
+keyAlias=vid4
+keyPassword=replace-with-key-password

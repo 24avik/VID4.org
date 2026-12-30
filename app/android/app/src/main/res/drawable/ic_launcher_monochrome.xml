@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Android 13+ Material You themed icon layer matching 66dp adaptive viewport 1:1 -->
+    <group
+        android:scaleX="0.66"
+        android:scaleY="0.66"
+        android:translateX="21"
+        android:translateY="21">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M27.4,31.6 A5.6,5.6 0 0 1 38.6,31.6 V68.4 A5.6,5.6 0 0 1 27.4,68.4 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M44.4,39.6 A5.6,5.6 0 0 1 55.6,39.6 V60.4 A5.6,5.6 0 0 1 44.4,60.4 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M61.4,47.6 A5.6,5.6 0 0 1 72.6,47.6 V52.4 A5.6,5.6 0 0 1 61.4,52.4 Z" />
+    </group>
+</vector>

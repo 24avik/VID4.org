@@ -1,0 +1,36 @@
+# Secrets & signing keys (NEVER commit)
+**/key.properties
+**/*.jks
+**/*.keystore
+**/*.p12
+**/*.pfx
+**/*.idsig
+**/*credentials*.txt
+.env
+.env.*
+!.env.example
+!key.properties.example
+
+# Build outputs & binaries
+**/build/
+**/.dart_tool/
+**/.gradle/
+**/.kotlin/
+**/.cxx/
+**/*.apk
+**/*.aab
+**/*.ipa
+**/*.symbols
+**/*.map.json
+**/.flutter-plugins-dependencies
+**/GeneratedPluginRegistrant.java
+**/local.properties
+
+# IDE & OS metadata
+**/.idea/
+**/*.iml
+**/.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.log

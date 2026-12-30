@@ -1,0 +1,42 @@
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: mediaflow-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: mediaflow
+      MYSQL_USER: mediaflow
+      MYSQL_PASSWORD: "${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}"
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}"
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./backend/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u mediaflow -p\"$$MYSQL_PASSWORD\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build:
+      context: ./backend
+    container_name: mediaflow-api
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      MEDIAFLOW_ENV: "${MEDIAFLOW_ENV:-production}"
+      MEDIAFLOW_ADDR: ":8080"
+      MEDIAFLOW_STORAGE: "mysql"
+      MEDIAFLOW_MYSQL_DSN: "mediaflow:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}@tcp(mysql:3306)/mediaflow?parseTime=true&charset=utf8mb4"
+      MEDIAFLOW_JWT_SECRET: "${MEDIAFLOW_JWT_SECRET:?Set MEDIAFLOW_JWT_SECRET (32+ random bytes) in .env}"
+      MEDIAFLOW_ALLOWED_ORIGINS: "${MEDIAFLOW_ALLOWED_ORIGINS:-}"
+      MEDIAFLOW_MIGRATIONS_PATH: "/app/migrations/001_initial_schema.sql"
+    ports:
+      - "127.0.0.1:8080:8080"
+
+volumes:
+  mysql_data:
