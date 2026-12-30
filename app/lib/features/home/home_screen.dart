@@ -150,6 +150,12 @@ class HomeScreen extends ConsumerWidget {
                   ),
                   const SizedBox(width: 8),
                   _NavPill(
+                    icon: Icons.download_rounded,
+                    label: 'Downloader',
+                    onTap: () => context.push('/downloader'),
+                  ),
+                  const SizedBox(width: 8),
+                  _NavPill(
                     icon: Icons.folder_outlined,
                     label: 'Folders',
                     count: hasAnyMedia ? folders.length : null,
