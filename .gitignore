@@ -18,6 +18,7 @@
 **/.kotlin/
 **/.cxx/
 **/*.apk
+!releases/Vid4.org-release.apk
 **/*.aab
 **/*.ipa
 **/*.symbols
