@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import '../../features/cleanup/storage_cleanup_screen.dart';
 import '../../features/folders/folders_screen.dart';
 import '../../features/home/home_screen.dart';
+import '../../features/downloader/downloader_screen.dart';
 import '../../features/library/collection_screen.dart';
 import '../../features/library/library_hub_screen.dart';
 import '../../features/library/music_screen.dart';
@@ -167,6 +168,7 @@ GoRouter buildAppRouter({String initialLocation = '/splash'}) {
           GoRoute(path: '/settings', pageBuilder: (_, s) => _tabPage(s, const SettingsScreen())),
         ],
       ),
+      GoRoute(path: '/downloader', pageBuilder: (_, s) => _slidePage(s, const DownloaderScreen())),
       GoRoute(path: '/folders', pageBuilder: (_, s) => _slidePage(s, const FoldersScreen())),
       GoRoute(path: '/playlists', pageBuilder: (_, s) => _slidePage(s, const PlaylistsScreen())),
       GoRoute(
